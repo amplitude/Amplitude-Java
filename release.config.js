@@ -18,41 +18,7 @@ module.exports = {
       "changelogFile": "CHANGELOG.md"
     }],
     "@semantic-release/github",
-    [
-      "@google/semantic-release-replace-plugin",
-      {
-        "replacements": [
-          {
-            "files": ["gradle.properties"],
-            "from": "VERSION_NAME=.*",
-            "to": "VERSION_NAME=${nextRelease.version}",
-            "results": [
-              {
-                "file": "gradle.properties",
-                "hasChanged": true,
-                "numMatches": 1,
-                "numReplacements": 1
-              }
-            ],
-            "countMatches": true
-          },
-          {
-            "files": ["src/main/java/com/amplitude/Constants.java"],
-            "from": "String SDK_VERSION = \".*\";",
-            "to": "String SDK_VERSION = \"${nextRelease.version}\";",
-            "results": [
-              {
-                "file": "src/main/java/com/amplitude/Constants.java",
-                "hasChanged": true,
-                "numMatches": 1,
-                "numReplacements": 1
-              }
-            ],
-            "countMatches": true
-          },
-        ]
-      }
-    ],
+    "./scripts/update-release-version.js",
     ["@semantic-release/git", {
       "assets": ["gradle.properties", "CHANGELOG.md", "src/main/java/com/amplitude/Constants.java"],
       "message": "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"

@@ -1,0 +1,6 @@
+minimumReleaseAge: 10080
+trustPolicy: no-downgrade
+
+overrides:
+  # The explicit plugin list in release.config.js publishes to Maven Central.
+  semantic-release>@semantic-release/npm: '-'
