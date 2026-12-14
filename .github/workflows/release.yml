@@ -59,21 +59,25 @@ jobs:
         run: ./gradlew test --info
 
       - name: Set up Node.js
+        if: ${{ github.event.inputs.dryRun != 'publish-only' }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '22.23.4'
+          node-version: '22.24.0'
+
+      - name: Install release dependencies
+        if: ${{ github.event.inputs.dryRun != 'publish-only' }}
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.34.8 --activate
+          pnpm install --frozen-lockfile
 
       - name: Semantic Release --dry-run
         if: ${{ github.event.inputs.dryRun == 'true' }}
-        run: |
-          npm ci
-          npm exec semantic-release -- --dry-run
+        run: pnpm exec semantic-release --dry-run
 
       - name: Semantic Release
         if: ${{ github.event.inputs.dryRun == 'false' }}
-        run: |
-          npm ci
-          npm exec semantic-release
+        run: pnpm exec semantic-release
 
       - name: Publish to Maven Central
         if: ${{ github.event.inputs.dryRun == 'publish-only' }}
