@@ -1,0 +1,343 @@
+name: Java release
+on:
+  workflow_call:
+    inputs:
+      mode: { required: true, type: string }
+      revision: { required: true, type: string }
+      release_pr: { type: string }
+      prepare_run_id: { type: string }
+      receipt_run_id: { type: string }
+      confirm_upload: { type: string }
+    outputs:
+      release_id:
+        value: ${{ jobs.result.outputs.release_id }}
+      outcome:
+        value: ${{ jobs.result.outputs.outcome }}
+      evidence:
+        value: ${{ jobs.result.outputs.evidence }}
+
+permissions: {}
+defaults:
+  run: { shell: bash }
+env:
+  SDK_PUBLISHER_API: ${{ github.workspace }}/publisher/api/v1.mjs
+  SDK_ID: '351501490'
+  MODE: ${{ inputs.mode }}
+  REVISION: ${{ inputs.revision }}
+  SOURCE_SHA: ${{ (inputs.mode == 'prepare' || inputs.mode == 'dry-run') && inputs.revision || '' }}
+  RELEASE_PR: ${{ inputs.release_pr }}
+  PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+  RECEIPT_RUN_ID: ${{ inputs.receipt_run_id }}
+  CONFIRM_UPLOAD: ${{ inputs.confirm_upload }}
+
+jobs:
+  # Java rebuilds the approved revision. Only preview and prepare calculate versions.
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: read, actions: read }
+    outputs:
+      version: ${{ steps.plan.outputs.version || steps.request.outputs.version }}
+      candidate: ${{ steps.candidate.outputs.artifact-id }}
+      source: ${{ steps.request.outputs.source || inputs.revision }}
+      signed: ${{ steps.request.outputs.signed }}
+      digest: ${{ steps.request.outputs.digest }}
+    steps:
+      - &tooling
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/Amplitude-Java
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+      - &publisher
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: publisher
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with: { node-version: '24', package-manager-cache: false }
+      - id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIN: ${{ job.workflow_sha }}
+          CALLEE: ${{ job.workflow_ref }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: node tooling/scripts/release.mjs request
+      - if: env.SOURCE_SHA != ''
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/Amplitude-Java
+          ref: ${{ inputs.revision }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        if: env.SOURCE_SHA != ''
+        working-directory: tooling
+        run: |
+          corepack pnpm install --frozen-lockfile --ignore-scripts
+          cd ../source
+          node ../tooling/scripts/plan.mjs
+      - id: candidate
+        if: steps.plan.outputs.version != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: candidate, path: candidate.json, if-no-files-found: error, retention-days: 7 }
+
+  # Only this unprivileged job executes the selected SDK checkout.
+  build:
+    needs: resolve
+    if: inputs.mode != 'recover'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      jars: ${{ steps.jars.outputs.artifact-id }}
+    steps:
+      - *tooling
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/Amplitude-Java
+          ref: ${{ inputs.revision }}
+          path: source
+          persist-credentials: false
+      - &java
+        uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
+        with: { distribution: zulu, java-version: '11' }
+      - if: needs.resolve.outputs.candidate != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: &candidate
+          artifact-ids: ${{ needs.resolve.outputs.candidate }}
+          merge-multiple: true
+      - name: Build the candidate or the approved merge
+        working-directory: source
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$REVISION" ]]
+          if [[ -f ../candidate.json ]]; then
+            for file in CHANGELOG.md gradle.properties src/main/java/com/amplitude/Constants.java; do
+              jq -er --arg f "$file" '.files[$f]' ../candidate.json | base64 -d > "$file"
+            done
+          fi
+          # Publication metadata comes from the pin. Re-pin when build settings change.
+          for file in build.gradle settings.gradle src/main/build.gradle; do cmp "$file" "../tooling/$file"; done
+          diff <(grep -v '^VERSION_NAME=' gradle.properties) <(grep -v '^VERSION_NAME=' ../tooling/gradle.properties)
+          if [[ -n "$VERSION" ]]; then grep -Fx "VERSION_NAME=$VERSION" gradle.properties; fi
+          ./gradlew --no-daemon --no-build-cache -PsignAllPublications=false -PmavenCentralPublishing=false \
+            build :main:sourcesJar :main:plainJavadocJar
+          if [[ -n "$VERSION" ]]; then
+            for jar in src/main/build/libs/main-"$VERSION"{,-sources,-javadoc}.jar; do test -s "$jar"; done
+          fi
+      - id: jars
+        if: inputs.mode == 'publish'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: jars, path: 'source/src/main/build/libs/*.jar', if-no-files-found: error }
+
+  prepare:
+    needs: [resolve, build]
+    if: github.run_attempt == '1' && inputs.mode == 'prepare' && needs.resolve.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: amplitude-java-prepare
+    permissions: { contents: read, id-token: write }
+    outputs:
+      plan: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: *candidate
+      - id: token
+        uses: amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with:
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/Amplitude-Java
+          identity: sdk-publisher-amplitude-java-prepare
+      - &records
+        id: records
+        uses: amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with: &recordGrant
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/sdk-publisher
+          identity: amplitude-java-records
+      - id: open
+        env: &prepareCredentials
+          RECORD_TOKEN: ${{ steps.records.outputs.token }}
+          CALLEE: ${{ job.workflow_ref }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+          PIN: ${{ job.workflow_sha }}
+        run: node tooling/scripts/release.mjs prepare
+      - id: save
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-plan-351501490-${{ steps.open.outputs.pr }}
+          path: release-plan.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Mark the recorded PR ready and report its exact head
+        env: *prepareCredentials
+        run: node tooling/scripts/release.mjs ready
+
+  sign:
+    needs: [resolve, build]
+    if: github.run_attempt == '1' && inputs.mode == 'publish' && needs.build.outputs.jars != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: { contents: read }
+    environment: amplitude-java-signing
+    outputs:
+      signed: ${{ steps.save.outputs.artifact-id }}
+      digest: ${{ steps.sign.outputs.digest }}
+    steps:
+      - *tooling
+      - *java
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.build.outputs.jars }}
+          path: jars
+          merge-multiple: true
+      - id: sign
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.SIGNING_KEY_ID }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
+          FINGERPRINT: ${{ vars.AMPLITUDE_JAVA_SIGNING_FINGERPRINT }}
+        run: bash tooling/scripts/maven.sh
+      - id: save
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: signed, path: signed, if-no-files-found: error, retention-days: 30 }
+
+  reserve:
+    needs: [resolve, sign]
+    if: github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { contents: read, actions: read, id-token: write }
+    environment: amplitude-java-github
+    env: &release
+      VERSION: ${{ needs.resolve.outputs.version }}
+      SIGNED_ID: ${{ needs.resolve.outputs.signed || needs.sign.outputs.signed }}
+      DIGEST: ${{ needs.resolve.outputs.digest || needs.sign.outputs.digest }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: &signedFiles
+          artifact-ids: ${{ env.SIGNED_ID }}
+          merge-multiple: true
+          run-id: ${{ inputs.receipt_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+          path: signed
+      - *records
+      - &token
+        id: token
+        uses: amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with:
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/Amplitude-Java
+          identity: sdk-publisher-amplitude-java-release
+      - env:
+          PIN: ${{ job.workflow_sha }}
+          FINGERPRINT: ${{ vars.AMPLITUDE_JAVA_SIGNING_FINGERPRINT }}
+          RECORD_TOKEN: ${{ steps.records.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+        run: node tooling/scripts/release.mjs reserve
+
+  central:
+    needs: [resolve, sign, reserve]
+    if: >-
+      !cancelled() && github.run_attempt == '1' && needs.resolve.result == 'success' &&
+      (needs.reserve.result == 'success' || inputs.mode == 'recover')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions: { contents: read, actions: read, id-token: write }
+    environment: amplitude-java-central
+    env: *release
+    outputs:
+      evidence: ${{ steps.proof.outputs.artifact-id }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - if: inputs.mode == 'recover' && inputs.confirm_upload == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tooling/scripts/release.mjs manifest
+      - if: inputs.mode == 'publish' || inputs.confirm_upload != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: *signedFiles
+      - if: inputs.mode == 'publish' || inputs.confirm_upload != ''
+        id: records
+        uses: amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with: *recordGrant
+      - if: inputs.mode == 'publish' || inputs.confirm_upload != ''
+        env:
+          RECORD_TOKEN: ${{ steps.records.outputs.token }}
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+        run: node tooling/scripts/release.mjs upload
+      - name: Verify Central files and detached signatures
+        env:
+          TESTED_SHA: ${{ needs.resolve.outputs.source }}
+          PIN: ${{ job.workflow_sha }}
+        run: node tooling/scripts/release.mjs verify
+      - id: proof
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: { name: verified, path: verified, if-no-files-found: error, retention-days: 30 }
+
+  finalize:
+    needs: [resolve, sign, central]
+    if: "!cancelled() && github.run_attempt == '1' && needs.central.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { contents: read, actions: read, id-token: write }
+    environment: amplitude-java-github
+    env: *release
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - *token
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+        run: node tooling/scripts/release.mjs finalize
+
+  result:
+    name: Release result
+    needs: [resolve, build, prepare, central, finalize]
+    if: "!cancelled() && !failure() && needs.resolve.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release_id: ${{ steps.result.outputs.release_id }}
+      outcome: ${{ steps.result.outputs.outcome }}
+      evidence: ${{ steps.result.outputs.evidence }}
+    steps:
+      - id: result
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          PREVIEW: ${{ needs.resolve.outputs.candidate }}
+          PLAN: ${{ needs.prepare.outputs.plan }}
+          VERIFIED: ${{ needs.central.outputs.evidence }}
+          FINALIZED: ${{ needs.finalize.result }}
+        run: |
+          echo "release_id=351501490/${PREPARE_RUN_ID:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          evidence=""
+          if [[ "$MODE" == publish || "$MODE" == recover ]]; then
+            [[ "$FINALIZED" == success ]] || exit 1
+            outcome=published
+            evidence="$VERIFIED"
+          elif [[ -z "$VERSION" ]]; then outcome=no-release
+          elif [[ "$MODE" == prepare ]]; then outcome=prepared; evidence="$PLAN"
+          else outcome=preview; evidence="$PREVIEW"
+          fi
+          [[ "$outcome" == no-release || "$evidence" =~ ^[1-9][0-9]*$ ]] || exit 1
+          printf 'outcome=%s\nevidence=%s\n' "$outcome" "$evidence" >> "$GITHUB_OUTPUT"
