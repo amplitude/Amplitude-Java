@@ -1,0 +1,62 @@
+name: Java publishing checks
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions: {}
+
+jobs:
+  source:
+    name: Validate Java release PR source
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { contents: read, statuses: read }
+    steps:
+      - name: Bind release commits to the original branch, tested parent and file set
+        shell: bash
+        env:
+          PREPARE_BOT_ID: ${{ vars.SDK_PUBLISHER_PREPARE_BOT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api=https://api.github.com/repos/amplitude/Amplitude-Java
+          branch="$(jq -er '.pull_request.head.ref | strings | select(length > 0)' "$GITHUB_EVENT_PATH")"
+          head_sha="$(jq -er '.pull_request.head.sha | select(test("^[a-f0-9]{40}$"))' "$GITHUB_EVENT_PATH")"
+          curl -fsS --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "$api/commits/$head_sha" > commit.json
+          if [[ "$branch" != sdk-publisher/* ]]; then
+            # Commit statuses are shared across PRs pointing at the same SHA.
+            jq -e 'all(.commit.message | split("\n")[]; startswith("SDK-Publisher-Prepare:") | not)' commit.json >/dev/null
+            exit 0
+          fi
+          jq -e '.pull_request.head.repo.id == 351501490' "$GITHUB_EVENT_PATH" >/dev/null
+          [[ "$branch" =~ ^sdk-publisher/stable/v[0-9]+\.[0-9]+\.[0-9]+/([1-9][0-9]*)/([a-f0-9]{40})$ ]]
+          prepare_run="${BASH_REMATCH[1]}"
+          source_sha="${BASH_REMATCH[2]}"
+          jq -e --arg source "$source_sha" --arg run "$prepare_run" '
+            (.commit.message | split("\n") | map(select(startswith("SDK-Publisher-Prepare:")))) == ["SDK-Publisher-Prepare: 351501490/" + $run] and
+            [.parents[].sha] == [$source] and .commit.verification.verified == true and
+            (.files | sort_by(.filename) | map([.filename, .status])) ==
+            [["CHANGELOG.md", "modified"], ["gradle.properties", "modified"],
+             ["src/main/java/com/amplitude/Constants.java", "modified"]]
+          ' commit.json > /dev/null
+
+          [[ "$PREPARE_BOT_ID" =~ ^[1-9][0-9]{0,14}$ ]] || { echo "::error::Set SDK_PUBLISHER_PREPARE_BOT_ID to the trusted bot user ID"; exit 1; }
+          pr="$(jq -er '.pull_request.number | numbers | select(. > 0 and floor == .)' "$GITHUB_EVENT_PATH")"
+          # Statuses are newest first. Never fall back to an earlier success from this bot.
+          for attempt in {1..12}; do
+            state="$(curl -fsS --max-time 10 -H "Authorization: Bearer $GH_TOKEN" "$api/commits/$head_sha/statuses?per_page=100" |
+              jq -ser --argjson bot "$PREPARE_BOT_ID" --arg expected "Prepared PR #$pr by run $prepare_run" '
+                if length != 1 or (.[0] | type) != "array" then error("Invalid status response") else .[0] end |
+                map(select(.context == "SDK Publisher / Prepared" and .creator.id == $bot)) |
+                if length == 0 or .[0].state == "pending" then "wait"
+                elif .[0].state == "success" and .[0].description == $expected then "prepared"
+                else error("Latest trusted preparation status is invalid for this PR and run") end')"
+            [[ "$state" == prepared ]] && break
+            (( attempt < 12 )) || { echo "::error::Missing trusted preparation status on $head_sha"; exit 1; }
+            sleep 10
+          done
+          # The target branch may have moved while waiting for preparation.
+          curl -fsS --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "$api/branches/main" |
+            jq -e --arg source "$source_sha" '.protected == true and .commit.sha == $source' > /dev/null
